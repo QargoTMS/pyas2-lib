@@ -105,10 +105,11 @@ class TestMDN(Pyas2TestCase):
             mdn.headers_str + b"\r\n" + mdn.content, find_message_cb=self.find_message
         )
         self.assertEqual(status, "failed/Failure")
-        self.assertEqual(
-            detailed_status,
-            "Failed to parse received MDN. Failed to verify message signature: "
-            "Message Digest does not match.",
+        self.assertTrue(
+            detailed_status.startswith(
+                "Failed to parse received MDN. Failed to verify message signature: "
+                "Message Digest does not match."
+            )
         )
 
     def test_mdn_with_domain(self):

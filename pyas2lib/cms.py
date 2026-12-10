@@ -440,6 +440,22 @@ def sign_message(
     ).dump()
 
 
+def _signer_details(signer, verify_cert, digest_alg):
+    """Describe who signed and how, so a failed verification names its cause."""
+    sid = signer["sid"]
+    if sid.name == "issuer_and_serial_number":
+        signer_id = f"serial {sid.chosen['serial_number'].native:X}"
+    else:
+        signer_id = f"key id {sid.native.hex().upper()}"
+    return (
+        f"signer {signer_id}, "
+        f"verify cert serial {verify_cert.asn1.serial_number:X}, "
+        f"digest {digest_alg}, "
+        f"signature {signer['signature_algorithm'].signature_algo}, "
+        f"signed attributes {'present' if signer['signed_attrs'] else 'absent'}"
+    )
+
+
 def verify_message(data_to_verify, signature, verify_cert):
     """Function parses an ASN.1 encrypted message and extracts/decrypts the original message.
 
@@ -483,7 +499,8 @@ def verify_message(data_to_verify, signature, verify_cert):
                 calc_message_digest = digest_func.digest()
                 if message_digest != calc_message_digest:
                     raise IntegrityError(
-                        "Failed to verify message signature: Message Digest does not match."
+                        "Failed to verify message signature: Message Digest does not match. "
+                        f"({_signer_details(signer, verify_cert, digest_alg)})"
                     )
 
                 signed_data = signer["signed_attrs"].untag().dump()
@@ -499,7 +516,8 @@ def verify_message(data_to_verify, signature, verify_cert):
                     raise AS2Exception("Unsupported Signature Algorithm")
             except Exception as e:
                 raise IntegrityError(
-                    "Failed to verify message signature: {}".format(e)
+                    f"Failed to verify message signature: {e} "
+                    f"({_signer_details(signer, verify_cert, digest_alg)})"
                 ) from e
     else:
         raise IntegrityError("Signed data not found in ASN.1 ")

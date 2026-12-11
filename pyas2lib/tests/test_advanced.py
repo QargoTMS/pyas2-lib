@@ -1,11 +1,14 @@
 """Module for testing the advanced features of pyas2lib."""
 import base64
+import hashlib
 import os
+import re
 from email import message
 from email import message_from_bytes as parse_mime
 
 import pytest
 from pyas2lib import as2
+from pyas2lib.cms import compress_message, sign_message
 from pyas2lib.exceptions import ImproperlyConfigured
 from pyas2lib.tests import Pyas2TestCase, TEST_DIR
 
@@ -256,6 +259,81 @@ class TestAdvanced(Pyas2TestCase):
         )
         self.assertEqual(status, "processed/Error")
         self.assertEqual(detailed_status, "authentication-failed")
+
+    def signed_message(self, signed_part, *extra_parts):
+        """Raw multipart/signed AS2 message with a signature of signed_part
+        made over its bytes as given and without signed attributes."""
+        signature = sign_message(
+            signed_part, "sha256", self.org.sign_key, use_signed_attributes=False
+        )
+        signature_part = (
+            b"Content-Type: application/pkcs7-signature; name=smime.p7s\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n"
+            + base64.encodebytes(signature).strip()
+        )
+        parts = (signed_part, signature_part) + extra_parts
+        return (
+            b"AS2-Version: 1.2\r\n"
+            b"AS2-From: some_partner\r\n"
+            b"AS2-To: some_organization\r\n"
+            b"Message-ID: <signed-as-received@test>\r\n"
+            b'Content-Type: multipart/signed; micalg=sha-256; boundary="sep"; '
+            b'protocol="application/pkcs7-signature"\r\n\r\n'
+            + b"".join(b"--sep\r\n" + part + b"\r\n" for part in parts)
+            + b"--sep--\r\n"
+        )
+
+    def test_signed_compressed_without_transfer_encoding(self):
+        """Test a compressed then signed message whose compressed part has
+        lone CR bytes and no Content-Transfer-Encoding header"""
+        self.partner.sign = True
+        original_message = compressed = b""
+        for i in range(1000):
+            original_message = b"ISA*00*test payload %d~" % i
+            compressed = compress_message(
+                b"Content-Type: application/EDI-X12\r\n\r\n" + original_message
+            )
+            if re.search(rb"\r(?!\n)", compressed):
+                break
+        self.assertRegex(compressed, rb"\r(?!\n)")
+        signed_part = (
+            b"Content-Type: application/pkcs7-mime; smime-type=compressed-data; "
+            b"name=smime.p7m\r\n\r\n" + compressed
+        )
+
+        in_message = as2.Message()
+        status, _, _ = in_message.parse(
+            self.signed_message(signed_part),
+            find_org_cb=self.find_org,
+            find_partner_cb=self.find_partner,
+            find_message_cb=lambda x, y: False,
+        )
+
+        self.assertEqual(status, "processed")
+        self.assertTrue(in_message.signed)
+        self.assertTrue(in_message.compressed)
+        self.assertEqual(original_message, in_message.payload.get_payload(decode=True))
+        self.assertEqual(
+            base64.b64encode(hashlib.sha256(signed_part).digest()), in_message.mic
+        )
+
+    def test_unsigned_part_after_signature_is_not_processed(self):
+        """Test that the payload is the part the signature was verified
+        against and not an unsigned part added after the signature"""
+        self.partner.sign = True
+        signed_part = b"Content-Type: text/plain\r\n\r\norder for 10 pallets"
+        unsigned_part = b"Content-Type: text/plain\r\n\r\norder for 100 pallets"
+
+        in_message = as2.Message()
+        status, _, _ = in_message.parse(
+            self.signed_message(signed_part, unsigned_part),
+            find_org_cb=self.find_org,
+            find_partner_cb=self.find_partner,
+            find_message_cb=lambda x, y: False,
+        )
+
+        self.assertEqual(status, "processed")
+        self.assertEqual(b"order for 10 pallets", in_message.content)
 
     def test_verify_certificate(self):
         """Test case where we have try to load an expired cert"""

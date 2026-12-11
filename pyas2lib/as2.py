@@ -620,6 +620,8 @@ class Message:
         # Parse the raw MIME message and extract its content and headers
         status, detailed_status, exception, mdn = "processed", None, (None, None), None
         self.payload = parse_mime(raw_content)
+        # The bytes the current payload was parsed from, as received
+        received_content = raw_content
         as2_headers = {}
         for k, v in self.payload.items():
             k = k.lower()
@@ -673,6 +675,7 @@ class Message:
                 )
 
                 self.payload = parse_mime(decrypted_content)
+                received_content = decrypted_content
 
                 if self.payload.get_content_type() == "text/plain":
                     self.payload = email_message.Message()
@@ -681,6 +684,11 @@ class Message:
 
             # Check for compressed data here
             self.compressed, self.payload = self._decompress_data(self.payload)
+            if self.compressed:
+                # self.payload is now the decompressed message, but its raw
+                # bytes are not available here, so there is no received
+                # content to verify a signature against.
+                received_content = None
 
             if (
                 self.sender.sign
@@ -704,20 +712,45 @@ class Message:
                     "application/pkcs7-signature",
                     "application/x-pkcs7-signature",
                 ]
+                boundary = self.payload.get_boundary()
                 for part in self.payload.walk():
                     if part.get_content_type() in signature_types:
                         signature = part.get_payload(decode=True)
                     else:
                         self.payload = part
 
-                # Verify the message, first using raw message and if it fails
-                # then convert to canonical form and try again
+                # Verify the message, first using the signed part exactly as
+                # received and if it fails then convert to canonical form and
+                # try again. Rebuilding the part can change its bytes, e.g.
+                # when the sender writes "Content-Transfer-Encoding: Binary".
                 mic_content = canonicalize(
                     self.payload,
                     canonicalize_as_binary=self.sender.canonicalize_as_binary,
                 )
                 verify_cert = self.sender.load_verify_cert()
-                self.digest_alg = verify_message(mic_content, signature, verify_cert)
+
+                received_part = None
+                if received_content is not None and boundary:
+                    delimiter = b"--" + boundary.encode("utf-8")
+                    if delimiter in received_content:
+                        received_part = extract_first_part(received_content, delimiter)
+
+                verified_as_received = False
+                if received_part is not None:
+                    try:
+                        self.digest_alg = verify_message(
+                            received_part, signature, verify_cert
+                        )
+                        mic_content, verified_as_received = received_part, True
+                        # Process the bytes the signature was verified against,
+                        # the walk above can end on a different part.
+                        self.payload = parse_mime(received_part)
+                    except IntegrityError:
+                        pass
+                if not verified_as_received:
+                    self.digest_alg = verify_message(
+                        mic_content, signature, verify_cert
+                    )
 
                 # Calculate the MIC Hash of the message to be verified
                 digest_func = hashlib.new(self.digest_alg)
